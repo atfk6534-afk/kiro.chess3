@@ -1,0 +1,992 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>KiroChess — Free Chess Analysis</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet"/>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg-0:#0d0d14;--bg-1:#12121e;--bg-2:#181828;--bg-3:#1e1e32;--bg-4:#252540;
+  --border:#2a2a44;--border-light:#33335a;
+  --text-0:#f0f0f8;--text-1:#b8b8d0;--text-2:#7878a0;--text-3:#4a4a6a;
+  --accent:#5b8cff;--green:#22c55e;--red:#ef4444;--yellow:#f59e0b;
+  --sq-light:#f0d9b5;--sq-dark:#b58863;--sq-light-hl:#cdd16f;--sq-dark-hl:#aaa23a;
+  --font:'DM Sans',system-ui,sans-serif;--mono:'JetBrains Mono',monospace;
+}
+html,body{height:100%;background:var(--bg-0);color:var(--text-0);font-family:var(--font);font-size:15px}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-track{background:var(--bg-1)}
+::-webkit-scrollbar-thumb{background:var(--bg-4);border-radius:3px}
+button{font-family:var(--font);cursor:pointer;border:none;outline:none}
+button:disabled{opacity:0.5;cursor:not-allowed}
+textarea,input{font-family:var(--font)}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.4}}
+@keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+@keyframes slideUp{from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:none}}
+.fade-in{animation:fadeIn 0.3s ease}
+.slide-up{animation:slideUp 0.4s cubic-bezier(.16,1,.3,1)}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script id="stockfish-code" type="text/plain">
+let sf = null;
+function load(){
+  return new Promise((res,rej)=>{
+    try{ importScripts('https://cdn.jsdelivr.net/npm/stockfish@16.0.0/src/stockfish.js'); res(); }
+    catch(e1){
+      try{ importScripts('https://unpkg.com/stockfish@16.0.0/src/stockfish.js'); res(); }
+      catch(e2){ rej(e2); }
+    }
+  });
+}
+self.onmessage=async function(e){
+  const msg=e.data;
+  if(msg==='init'){
+    try{
+      await load();
+      if(typeof Stockfish!=='undefined'){
+        sf=Stockfish();
+        sf.addMessageListener(line=>self.postMessage(line));
+      } else if(typeof STOCKFISH!=='undefined'){
+        sf=STOCKFISH();
+        sf.onmessage=ev=>self.postMessage(typeof ev==='string'?ev:ev.data);
+      } else { self.postMessage('error: no stockfish'); return; }
+      sf.postMessage('uci');
+      sf.postMessage('setoption name MultiPV value 3');
+      sf.postMessage('setoption name Threads value 1');
+      sf.postMessage('setoption name Hash value 16');
+      sf.postMessage('isready');
+    } catch(err){ self.postMessage('error: '+err.message); }
+    return;
+  }
+  if(sf){ if(typeof sf.postMessage==='function') sf.postMessage(msg); }
+};
+</script>
+
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback, useMemo } = React;
+
+// ── Constants ──────────────────────────────────────────────────────────────────
+const FILES = ['a','b','c','d','e','f','g','h'];
+const RANKS = ['8','7','6','5','4','3','2','1'];
+const PIECE_CHARS = {
+  wK:'♔',wQ:'♕',wR:'♖',wB:'♗',wN:'♘',wP:'♙',
+  bK:'♚',bQ:'♛',bR:'♜',bB:'♝',bN:'♞',bP:'♟'
+};
+const CLASS_META = {
+  brilliant: {label:'Brilliant!!',color:'#1baca6',symbol:'!!',emoji:'💎',bg:'rgba(27,172,166,0.15)'},
+  great:     {label:'Great!',     color:'#5c8bb0',symbol:'!', emoji:'⚡',bg:'rgba(92,139,176,0.15)'},
+  best:      {label:'Best',       color:'#97af8b',symbol:'',  emoji:'✓', bg:'rgba(151,175,139,0.15)'},
+  excellent: {label:'Excellent',  color:'#96bc4b',symbol:'!', emoji:'✨',bg:'rgba(150,188,75,0.15)'},
+  good:      {label:'Good',       color:'#96bc4b',symbol:'',  emoji:'👍',bg:'rgba(150,188,75,0.1)'},
+  inaccuracy:{label:'Inaccuracy', color:'#f0c15f',symbol:'?!',emoji:'⚠️',bg:'rgba(240,193,95,0.15)'},
+  mistake:   {label:'Mistake',    color:'#e07e31',symbol:'?', emoji:'❌',bg:'rgba(224,126,49,0.15)'},
+  blunder:   {label:'Blunder',    color:'#c93838',symbol:'??',emoji:'💀',bg:'rgba(201,56,56,0.15)'},
+};
+
+// ── Chess helpers ──────────────────────────────────────────────────────────────
+function parsePGN(pgn){
+  const game = new Chess();
+  let ok = false;
+  try { game.load_pgn(pgn,{sloppy:true}); ok=true; } catch{}
+  if(!ok){
+    const cleaned = pgn.replace(/\[.*?\]/g,'').replace(/\{[^}]*\}/g,'')
+      .replace(/\([^)]*\)/g,'').replace(/\d+\.(\.\.)?\s*/g,'')
+      .replace(/1-0|0-1|1\/2-1\/2|\*/g,'');
+    const tokens = cleaned.trim().split(/\s+/).filter(Boolean);
+    const g2 = new Chess();
+    for(const t of tokens){ try{ if(!g2.move(t,{sloppy:true})) break; } catch{ break; } }
+    if(g2.history().length>0) return buildData(g2);
+    return null;
+  }
+  return buildData(game);
+}
+
+function buildData(game){
+  const hist = game.history({verbose:true});
+  const chess = new Chess();
+  const positions = [chess.fen()];
+  for(const m of hist){ chess.move(m); positions.push(chess.fen()); }
+  const rawH = (game.header && typeof game.header==='function') ? game.header() : {};
+  const header = Object.fromEntries(Object.entries(rawH).filter(([,v])=>v&&v!=='?'&&v!=='??'&&v!=='????.??.??'));
+  return {
+    moves: hist.map(m=>({
+      san:m.san, uci:m.from+m.to+(m.promotion||''),
+      from:m.from, to:m.to, color:m.color, piece:m.piece, captured:m.captured||null,
+    })),
+    positions, header,
+  };
+}
+
+function classifyMove(cpLoss, wasBest){
+  if(wasBest||cpLoss<=0) return 'best';
+  if(cpLoss<=10)  return 'excellent';
+  if(cpLoss<=25)  return 'good';
+  if(cpLoss<=50)  return 'inaccuracy';
+  if(cpLoss<=100) return 'mistake';
+  return 'blunder';
+}
+
+function evalBarPct(cp){ return 50+(Math.atan((cp/100)*0.4)/Math.PI)*100; }
+function fmtScore(cp,isMate,mateIn){
+  if(isMate) return mateIn>0?`+M${mateIn}`:`-M${Math.abs(mateIn)}`;
+  const v=cp/100; return v>=0?`+${v.toFixed(2)}`:v.toFixed(2);
+}
+function calcAccuracy(anns,color){
+  const moves=anns.filter((_,i)=>color==='w'?i%2===0:i%2===1);
+  if(!moves.length) return 100;
+  const sc=moves.map(m=>100*Math.exp(-0.004*Math.min(m.cpLoss||0,1000)));
+  return Math.round(sc.reduce((a,b)=>a+b,0)/sc.length);
+}
+function sqCenter(sq,flipped,sz=60){
+  const f=FILES.indexOf(sq[0]), r=RANKS.indexOf(sq[1]);
+  const fi=flipped?7-f:f, ri=flipped?7-r:r;
+  return {x:fi*sz+sz/2, y:ri*sz+sz/2};
+}
+function explanation(ann){
+  const {class:cls,cpLoss,san,bestMove,uci}=ann;
+  const best=bestMove&&bestMove!==uci?` Engine suggests ${bestMove}.`:'';
+  const pawns=(Math.round(cpLoss/10)/10).toFixed(1);
+  if(cls==='blunder')    return `${san} is a blunder — loses ${pawns} pawns of advantage.${best} Avoid leaving pieces unprotected.`;
+  if(cls==='mistake')    return `${san} is a mistake — gives away ${pawns} pawns.${best}`;
+  if(cls==='inaccuracy') return `${san} is slightly inaccurate (${pawns} pawns lost).${best}`;
+  if(cls==='best')       return `${san} is the engine's top choice — perfect!`;
+  if(cls==='excellent')  return `${san} is excellent — nearly optimal play.`;
+  if(cls==='good')       return `${san} is a solid move.`;
+  return `${san} is a reasonable move.`;
+}
+
+// ── Stockfish hook ─────────────────────────────────────────────────────────────
+function useStockfish(){
+  const [status,setStatus]=useState('loading');
+  const wRef=useRef(null);
+  const resolveRef=useRef(null);
+  const bufRef=useRef([]);
+  const queueRef=useRef([]);
+
+  useEffect(()=>{
+    const code=document.getElementById('stockfish-code').textContent;
+    const blob=new Blob([code],{type:'application/javascript'});
+    const url=URL.createObjectURL(blob);
+    const w=new Worker(url);
+    wRef.current=w;
+
+    w.onmessage=e=>{
+      const line=typeof e.data==='string'?e.data:String(e.data);
+      if(line.startsWith('error:')){ setStatus('error'); return; }
+      if(line==='readyok'){ setStatus('ready'); return; }
+      bufRef.current.push(line);
+      if(line.startsWith('bestmove')){
+        const res=resolveRef.current; resolveRef.current=null;
+        const result=[...bufRef.current]; bufRef.current=[];
+        if(res) res(result);
+        const next=queueRef.current.shift(); if(next) next();
+      }
+    };
+    w.onerror=()=>setStatus('error');
+    w.postMessage('init');
+
+    return()=>{ w.terminate(); URL.revokeObjectURL(url); };
+  },[]);
+
+  const analyze=useCallback((fen,depth=18)=>new Promise((res,rej)=>{
+    if(!wRef.current) return rej(new Error('no worker'));
+    const task=()=>{
+      bufRef.current=[];
+      resolveRef.current=res;
+      wRef.current.postMessage('stop');
+      wRef.current.postMessage(`position fen ${fen}`);
+      wRef.current.postMessage(`go depth ${depth}`);
+    };
+    if(!resolveRef.current) task(); else queueRef.current.push(task);
+  }),[]);
+
+  const stop=useCallback(()=>{
+    if(wRef.current) wRef.current.postMessage('stop');
+    resolveRef.current=null; bufRef.current=[]; queueRef.current=[];
+  },[]);
+
+  return {status,analyze,stop};
+}
+
+function parseEngine(lines){
+  const mpMap={};
+  for(const l of lines){
+    if(!l.startsWith('info')||!l.includes('score')||!l.includes(' pv ')) continue;
+    const mp=(l.match(/multipv (\d+)/)||[,'1'])[1];
+    mpMap[mp]=l;
+  }
+  const bmLine=lines.find(l=>l.startsWith('bestmove'));
+  const bestmove=bmLine?bmLine.split(' ')[1]:null;
+  const pvs=Object.entries(mpMap).map(([mp,l])=>{
+    const cp=(l.match(/score cp (-?\d+)/)||[,0])[1];
+    const mate=(l.match(/score mate (-?\d+)/)||[,null])[1];
+    const pvM=l.match(/ pv ([a-h][1-8][a-h][1-8][qrbn]?(?:\s[a-h][1-8][a-h][1-8][qrbn]?)*)/);
+    const isMate=mate!==null; const mateIn=isMate?parseInt(mate):0;
+    const score=isMate?(mateIn>0?30000:-30000):parseInt(cp);
+    return {rank:parseInt(mp),score,isMate,mateIn,moves:pvM?pvM[1].trim().split(/\s+/):[]};
+  }).sort((a,b)=>a.rank-b.rank);
+  return {pvs,bestmove};
+}
+
+// ── Components ─────────────────────────────────────────────────────────────────
+
+function Board({fen,flipped,lastMove,arrows,sz=60}){
+  const board=useMemo(()=>{
+    if(!fen) return null;
+    try{ const g=new Chess(fen); return g.board(); } catch{ return null; }
+  },[fen]);
+
+  if(!board) return (
+    <div style={{width:sz*8,height:sz*8,background:'#1a1a2e',borderRadius:8,
+      display:'flex',alignItems:'center',justifyContent:'center',color:'#555',fontSize:14}}>
+      Load a PGN to start
+    </div>
+  );
+
+  const ranks=flipped?[...RANKS].reverse():RANKS;
+  const files=flipped?[...FILES].reverse():FILES;
+  const bSz=sz*8;
+
+  return (
+    <div style={{position:'relative',width:bSz,height:bSz,userSelect:'none',flexShrink:0}}>
+      <div style={{display:'grid',gridTemplateColumns:`repeat(8,${sz}px)`,
+        width:bSz,height:bSz,borderRadius:8,overflow:'hidden',
+        boxShadow:'0 24px 60px rgba(0,0,0,0.7)'}}>
+        {ranks.map((rank,ri)=>files.map((file,fi)=>{
+          const sq=file+rank;
+          const isLight=(ri+fi)%2===0;
+          const isLast=lastMove&&(lastMove.from===sq||lastMove.to===sq);
+          const ri2=flipped?7-ri:ri, fi2=flipped?7-fi:fi;
+          const piece=board[ri2]?.[fi2];
+          let bg=isLight?'var(--sq-light)':'var(--sq-dark)';
+          if(isLast) bg=isLight?'var(--sq-light-hl)':'var(--sq-dark-hl)';
+          const pk=piece?(piece.color+piece.type.toUpperCase()):null;
+          return (
+            <div key={sq} style={{width:sz,height:sz,background:bg,
+              display:'flex',alignItems:'center',justifyContent:'center',
+              position:'relative',transition:'background 0.2s'}}>
+              {fi===0&&<span style={{position:'absolute',top:2,left:3,fontSize:9,fontWeight:700,
+                color:isLight?'var(--sq-dark)':'var(--sq-light)',opacity:0.8}}>{rank}</span>}
+              {ri===7&&<span style={{position:'absolute',bottom:2,right:3,fontSize:9,fontWeight:700,
+                color:isLight?'var(--sq-dark)':'var(--sq-light)',opacity:0.8}}>{file}</span>}
+              {pk&&<span style={{fontSize:sz*0.72,lineHeight:1,
+                filter:piece.color==='w'
+                  ?'drop-shadow(0 1px 2px rgba(0,0,0,0.8)) drop-shadow(0 0 1px rgba(0,0,0,1))'
+                  :'drop-shadow(0 1px 2px rgba(0,0,0,0.5))'}}>{PIECE_CHARS[pk]}</span>}
+            </div>
+          );
+        }))}
+      </div>
+      <svg style={{position:'absolute',top:0,left:0,width:bSz,height:bSz,pointerEvents:'none'}}
+        viewBox={`0 0 ${bSz} ${bSz}`}>
+        <defs>
+          {['green','blue','orange','red'].map(c=>{
+            const fill={green:'#22c55e',blue:'#3b82f6',orange:'#f97316',red:'#ef4444'}[c];
+            return <marker key={c} id={`arr-${c}`} markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
+              <path d="M0,0 L6,3 L0,6 Z" fill={fill} opacity="0.9"/>
+            </marker>;
+          })}
+        </defs>
+        {arrows.map((a,i)=>{
+          const from=sqCenter(a.from,flipped,sz);
+          const to=sqCenter(a.to,flipped,sz);
+          const dx=to.x-from.x, dy=to.y-from.y;
+          const ex=from.x+dx*0.82, ey=from.y+dy*0.82;
+          const col={green:'#22c55e',blue:'#3b82f6',orange:'#f97316',red:'#ef4444'}[a.color]||'#22c55e';
+          return <line key={i} x1={from.x} y1={from.y} x2={ex} y2={ey}
+            stroke={col} strokeWidth={sz*0.12} strokeOpacity={0.82}
+            strokeLinecap="round" markerEnd={`url(#arr-${a.color||'green'})`}/>;
+        })}
+      </svg>
+    </div>
+  );
+}
+
+function EvalBar({cp=0,isMate=false,mateIn=0,height=480}){
+  const whitePct=evalBarPct(cp);
+  const v=cp/100;
+  const score=isMate?(mateIn>0?`+M${mateIn}`:`-M${Math.abs(mateIn)}`):(v>=0?`+${v.toFixed(1)}`:v.toFixed(1));
+  return (
+    <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:6,marginRight:10}}>
+      <div style={{width:26,height,borderRadius:6,overflow:'hidden',border:'1px solid var(--border)',
+        background:'#111',position:'relative',flexShrink:0}}>
+        <div style={{position:'absolute',top:0,left:0,right:0,height:`${100-whitePct}%`,
+          background:'linear-gradient(180deg,#1a1a1a,#2d2d2d)',transition:'height 0.6s cubic-bezier(0.4,0,0.2,1)'}}/>
+        <div style={{position:'absolute',bottom:0,left:0,right:0,height:`${whitePct}%`,
+          background:'linear-gradient(0deg,#f8f8f8,#e0e0e0)',transition:'height 0.6s cubic-bezier(0.4,0,0.2,1)'}}/>
+        <div style={{position:'absolute',top:'50%',left:0,right:0,height:1,background:'rgba(255,255,255,0.15)'}}/>
+      </div>
+      <div style={{fontSize:11,fontWeight:700,fontFamily:'var(--mono)',
+        color:cp>0?'#e8e8e8':cp<0?'#888':'#666'}}>{score}</div>
+    </div>
+  );
+}
+
+function EvalGraph({evalHistory,annotations,currentMove,onSeek}){
+  const H=80;
+  if(evalHistory.length<2) return null;
+  const n=evalHistory.length;
+  const pts=evalHistory.map((e,i)=>({x:i,y:evalBarPct(e.cp||0)}));
+  const toX=i=>(i/(n-1))*460;
+  const toY=p=>H-(p/100)*H;
+  const pathD=pts.map((p,i)=>`${i===0?'M':'L'}${toX(p.x)},${toY(p.y)}`).join(' ');
+  const wArea=`${pathD} L${toX(n-1)},${H/2} L0,${H/2} Z`;
+  const bArea=`${pathD} L${toX(n-1)},0 L0,0 Z`;
+  const curX=currentMove<n?toX(currentMove):toX(n-1);
+  const curY=currentMove<n?toY(pts[currentMove]?.y||50):H/2;
+  const markers=annotations.map((a,i)=>{
+    if(!['blunder','mistake'].includes(a.class)) return null;
+    const idx=i+1; if(idx>=n) return null;
+    return {x:toX(idx),y:toY(pts[idx]?.y||50),color:CLASS_META[a.class]?.color};
+  }).filter(Boolean);
+
+  return (
+    <div style={{padding:'8px 12px 4px',borderBottom:'1px solid var(--border)'}}>
+      <div style={{fontSize:11,color:'var(--text-3)',marginBottom:4,
+        textTransform:'uppercase',letterSpacing:1,fontWeight:600}}>Evaluation</div>
+      <svg width="100%" height={H} viewBox={`0 0 460 ${H}`} preserveAspectRatio="none"
+        style={{display:'block',cursor:'pointer',borderRadius:4}}
+        onClick={e=>{
+          const r=e.currentTarget.getBoundingClientRect();
+          const idx=Math.round(((e.clientX-r.left)/r.width)*(n-1));
+          onSeek(Math.max(0,Math.min(n-1,idx)));
+        }}>
+        <defs>
+          <clipPath id="cwh"><rect x={0} y={H/2} width={460} height={H/2}/></clipPath>
+          <clipPath id="cbk"><rect x={0} y={0} width={460} height={H/2}/></clipPath>
+        </defs>
+        <rect width={460} height={H} fill="var(--bg-1)" rx={4}/>
+        <path d={wArea} fill="rgba(255,255,255,0.12)" clipPath="url(#cwh)"/>
+        <path d={bArea} fill="rgba(0,0,0,0.35)" clipPath="url(#cbk)"/>
+        <line x1={0} y1={H/2} x2={460} y2={H/2} stroke="rgba(255,255,255,0.15)" strokeWidth={1}/>
+        <path d={pathD} fill="none" stroke="rgba(96,165,250,0.8)" strokeWidth={1.5} strokeLinejoin="round"/>
+        {markers.map((m,i)=><circle key={i} cx={m.x} cy={m.y} r={3} fill={m.color} opacity={0.9}/>)}
+        <line x1={curX} y1={0} x2={curX} y2={H} stroke="rgba(255,255,255,0.2)" strokeWidth={1} strokeDasharray="3,3"/>
+        <circle cx={curX} cy={curY} r={4} fill="#f59e0b" stroke="#fff" strokeWidth={1.5}/>
+      </svg>
+    </div>
+  );
+}
+
+function MoveList({moves,annotations,currentMove,onSelect}){
+  const activeRef=useRef(null);
+  useEffect(()=>{ if(activeRef.current) activeRef.current.scrollIntoView({block:'nearest',behavior:'smooth'}); },[currentMove]);
+  const rows=[];
+  for(let i=0;i<moves.length;i+=2) rows.push([moves[i],moves[i+1]]);
+  return (
+    <div style={{flex:1,overflowY:'auto',padding:'6px 4px'}}>
+      {rows.map((pair,ri)=>(
+        <div key={ri} style={{display:'flex',alignItems:'center',padding:'1px 6px'}}>
+          <span style={{width:28,flexShrink:0,fontSize:12,color:'var(--text-3)',fontFamily:'var(--mono)'}}>{ri+1}.</span>
+          {[0,1].map(side=>{
+            const mv=pair[side]; if(!mv) return <span key={side} style={{flex:1}}/>;
+            const idx=ri*2+side;
+            const ann=annotations[idx];
+            const isActive=currentMove===idx+1;
+            const meta=ann?CLASS_META[ann.class]:null;
+            return (
+              <button key={side} ref={isActive?activeRef:null} onClick={()=>onSelect(idx+1)}
+                style={{flex:1,padding:'4px 8px',margin:'1px 2px',
+                  background:isActive?'var(--bg-4)':'transparent',
+                  border:`1px solid ${isActive?'var(--border-light)':'transparent'}`,
+                  borderRadius:5,cursor:'pointer',
+                  color:meta?meta.color:'var(--text-0)',
+                  fontSize:13,fontWeight:isActive?600:400,
+                  display:'flex',alignItems:'center',gap:3,transition:'all 0.12s'}}>
+                <span>{mv.san}</span>
+                {meta?.symbol&&<span style={{fontSize:11,opacity:0.85,fontWeight:700}}>{meta.symbol}</span>}
+                {ann&&<span style={{width:6,height:6,borderRadius:'50%',
+                  background:meta?.color,flexShrink:0,marginLeft:'auto',opacity:0.8}}/>}
+              </button>
+            );
+          })}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function AnnotationPanel({ann,moveNum}){
+  if(!ann) return (
+    <div style={{padding:'20px 16px',color:'var(--text-3)',textAlign:'center',fontSize:13}}>
+      Click a move to see analysis
+    </div>
+  );
+  const meta=CLASS_META[ann.class];
+  const sf=v=>{const x=v/100;return x>=0?`+${x.toFixed(2)}`:x.toFixed(2);};
+  return (
+    <div style={{padding:'12px 14px'}} className="fade-in">
+      <div style={{display:'flex',alignItems:'center',gap:12,padding:'10px 14px',
+        borderRadius:8,background:meta.bg,border:`1px solid ${meta.color}44`,marginBottom:12}}>
+        <span style={{fontSize:26,lineHeight:1}}>{meta.emoji}</span>
+        <div style={{flex:1}}>
+          <div style={{color:meta.color,fontWeight:700,fontSize:15}}>
+            {meta.label} {meta.symbol&&<span style={{fontFamily:'var(--mono)'}}>{meta.symbol}</span>}
+          </div>
+          <div style={{color:'var(--text-2)',fontSize:12,marginTop:1}}>{ann.san}</div>
+        </div>
+        <div style={{textAlign:'right'}}>
+          <div style={{fontFamily:'var(--mono)',fontSize:13,fontWeight:600,
+            color:ann.scoreAfter>0?'#e8e8e8':ann.scoreAfter<0?'var(--text-2)':'var(--text-2)'}}>{sf(ann.scoreAfter||0)}</div>
+          {ann.cpLoss>5&&<div style={{fontFamily:'var(--mono)',fontSize:11,color:'#c93838',marginTop:1}}>
+            -{(ann.cpLoss/100).toFixed(2)}</div>}
+        </div>
+      </div>
+      <div style={{padding:'10px 12px',borderRadius:6,background:'var(--bg-3)',
+        fontSize:13,color:'var(--text-1)',lineHeight:1.6,marginBottom:12}}>{explanation(ann)}</div>
+      {ann.bestMove&&ann.bestMove!==ann.uci&&(
+        <div style={{display:'flex',alignItems:'center',gap:8,padding:'8px 12px',
+          borderRadius:6,background:'rgba(34,197,94,0.08)',border:'1px solid rgba(34,197,94,0.25)',
+          marginBottom:12,fontSize:13}}>
+          <span style={{color:'#22c55e',fontSize:16}}>✓</span>
+          <span style={{color:'var(--text-1)'}}>Best:</span>
+          <code style={{fontFamily:'var(--mono)',fontWeight:700,color:'#4ade80',
+            background:'rgba(34,197,94,0.1)',padding:'1px 6px',borderRadius:4}}>{ann.bestMove}</code>
+          {ann.pvScore!==undefined&&<span style={{marginLeft:'auto',fontFamily:'var(--mono)',
+            fontSize:12,color:'#4ade80'}}>{sf(ann.pvScore)}</span>}
+        </div>
+      )}
+      {ann.pvs?.length>0&&(
+        <div>
+          <div style={{fontSize:11,color:'var(--text-3)',textTransform:'uppercase',
+            letterSpacing:1,fontWeight:600,marginBottom:6}}>Engine Lines</div>
+          {ann.pvs.slice(0,3).map((pv,i)=>(
+            <div key={i} style={{display:'flex',gap:8,padding:'5px 0',fontSize:12,
+              color:i===0?'#86efac':'var(--text-2)',
+              borderBottom:i<2?'1px solid var(--border)':'none',alignItems:'center'}}>
+              <span style={{color:'var(--text-3)',width:14,flexShrink:0,fontFamily:'var(--mono)'}}>{i+1}.</span>
+              <span style={{fontFamily:'var(--mono)',flex:1,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>
+                {pv.moves?.slice(0,5).join(' ')||'—'}
+              </span>
+              <span style={{fontFamily:'var(--mono)',color:pv.score>0?'#86efac':'#f87171',flexShrink:0}}>
+                {pv.isMate?`M${Math.abs(pv.mateIn)}`:sf(pv.score)}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AccuracyRing({value,label,color}){
+  const r=36,stroke=6,circ=2*Math.PI*r,prog=(value/100)*circ;
+  return (
+    <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:6}}>
+      <div style={{position:'relative',width:90,height:90}}>
+        <svg width={90} height={90} style={{transform:'rotate(-90deg)'}}>
+          <circle cx={45} cy={45} r={r} fill="none" stroke="var(--bg-4)" strokeWidth={stroke}/>
+          <circle cx={45} cy={45} r={r} fill="none" stroke={color} strokeWidth={stroke}
+            strokeDasharray={circ} strokeDashoffset={circ-prog} strokeLinecap="round"
+            style={{transition:'stroke-dashoffset 1s cubic-bezier(0.4,0,0.2,1)'}}/>
+        </svg>
+        <div style={{position:'absolute',inset:0,display:'flex',flexDirection:'column',
+          alignItems:'center',justifyContent:'center'}}>
+          <span style={{fontSize:20,fontWeight:800,color,lineHeight:1}}>{value}</span>
+          <span style={{fontSize:9,color:'var(--text-3)',fontWeight:600,marginTop:1}}>%</span>
+        </div>
+      </div>
+      <div style={{fontSize:12,color:'var(--text-2)',fontWeight:600}}>{label}</div>
+    </div>
+  );
+}
+
+function Summary({accuracy,annotations,header}){
+  if(!annotations?.length) return (
+    <div style={{padding:'32px 16px',textAlign:'center',color:'var(--text-3)',fontSize:13}}>
+      Run analysis to see accuracy summary
+    </div>
+  );
+  const counts={};
+  for(const a of annotations) counts[a.class]=(counts[a.class]||0)+1;
+  const ordered=['brilliant','great','best','excellent','good','inaccuracy','mistake','blunder'];
+  const accColor=a=>a>=90?'#22c55e':a>=75?'#84cc16':a>=60?'#f59e0b':a>=45?'#f97316':'#ef4444';
+  return (
+    <div style={{padding:'16px'}} className="fade-in">
+      {(header?.White||header?.Black)&&(
+        <div style={{display:'flex',justifyContent:'space-between',padding:'10px 14px',
+          borderRadius:8,background:'var(--bg-3)',marginBottom:16,fontSize:13,gap:8}}>
+          <div style={{display:'flex',alignItems:'center',gap:8}}>
+            <span style={{fontSize:18}}>♔</span>
+            <div>
+              <div style={{fontWeight:600}}>{header.White||'White'}</div>
+              {header.WhiteElo&&<div style={{fontSize:11,color:'var(--text-3)'}}>{header.WhiteElo}</div>}
+            </div>
+          </div>
+          <div style={{color:'var(--text-3)',alignSelf:'center'}}>vs</div>
+          <div style={{display:'flex',alignItems:'center',gap:8,flexDirection:'row-reverse',textAlign:'right'}}>
+            <span style={{fontSize:18}}>♚</span>
+            <div>
+              <div style={{fontWeight:600}}>{header.Black||'Black'}</div>
+              {header.BlackElo&&<div style={{fontSize:11,color:'var(--text-3)'}}>{header.BlackElo}</div>}
+            </div>
+          </div>
+        </div>
+      )}
+      <div style={{display:'flex',justifyContent:'center',gap:32,marginBottom:20}}>
+        <AccuracyRing value={accuracy.white} label="White" color={accColor(accuracy.white)}/>
+        <AccuracyRing value={accuracy.black} label="Black" color={accColor(accuracy.black)}/>
+      </div>
+      <div style={{borderRadius:8,overflow:'hidden',border:'1px solid var(--border)'}}>
+        {ordered.map(cls=>{
+          const cnt=counts[cls]||0;
+          const meta=CLASS_META[cls];
+          const pct=Math.round((cnt/annotations.length)*100);
+          return (
+            <div key={cls} style={{display:'flex',alignItems:'center',gap:10,padding:'8px 12px',
+              borderBottom:'1px solid var(--border)',opacity:cnt===0?0.3:1}}>
+              <span style={{fontSize:16,width:22,textAlign:'center'}}>{meta.emoji}</span>
+              <span style={{flex:1,fontSize:13,color:meta.color,fontWeight:500}}>{meta.label}</span>
+              <div style={{width:80,height:6,background:'var(--bg-4)',borderRadius:3,overflow:'hidden'}}>
+                <div style={{width:`${pct}%`,height:'100%',background:meta.color,borderRadius:3,transition:'width 0.8s ease'}}/>
+              </div>
+              <span style={{width:24,textAlign:'right',fontFamily:'var(--mono)',fontSize:13,
+                color:'var(--text-1)',fontWeight:600}}>{cnt}</span>
+            </div>
+          );
+        })}
+      </div>
+      {header?.Result&&(
+        <div style={{marginTop:14,textAlign:'center',padding:'8px',borderRadius:6,
+          background:'var(--bg-3)',fontSize:13,color:'var(--text-2)'}}>
+          Result: <strong style={{color:'var(--text-0)'}}>{header.Result}</strong>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const SAMPLE_PGNS=[
+  {label:'Immortal Game',pgn:`[White "Anderssen"][Black "Kieseritzky"][Result "1-0"]
+1. e4 e5 2. f4 exf4 3. Bc4 Qh4+ 4. Kf1 b5 5. Bxb5 Nf6 6. Nf3 Qh6 7. d3 Nh5
+8. Nh4 Qg5 9. Nf5 c6 10. g4 Nf6 11. Rg1 cxb5 12. h4 Qg6 13. h5 Qg5 14. Qf3 Ng8
+15. Bxf4 Qf6 16. Nc3 Bc5 17. Nd5 Qxb2 18. Bd6 Bxg1 19. e5 Qxa1+ 20. Ke2 Na6
+21. Nxg7+ Kd8 22. Qf6+ Nxf6 23. Be7# 1-0`},
+  {label:'Opera Game',pgn:`[White "Morphy"][Black "Allies"][Result "1-0"]
+1. e4 e5 2. Nf3 d6 3. d4 Bg4 4. dxe5 Bxf3 5. Qxf3 dxe5 6. Bc4 Nf6 7. Qb3 Qe7
+8. Nc3 c6 9. Bg5 b5 10. Nxb5 cxb5 11. Bxb5+ Nbd7 12. O-O-O Rd8 13. Rxd7 Rxd7
+14. Rd1 Qe6 15. Bxd7+ Nxd7 16. Qb8+ Nxb8 17. Rd8# 1-0`},
+  {label:'Modern Game',pgn:`1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5 7. Bb3 d6
+8. c3 O-O 9. h3 Nb8 10. d4 Nbd7 11. Nbd2 Bb7 12. Bc2 Re8 13. Nf1 Bf8
+14. Ng3 g6 15. d5 c6 16. dxc6 Bxc6 17. Nf5 Nc5 18. Bg5 h6 1-0`},
+];
+
+function PGNModal({onLoad,onClose}){
+  const [pgn,setPgn]=useState('');
+  const [err,setErr]=useState('');
+  const handle=()=>{
+    if(!pgn.trim()){ setErr('Please paste a PGN or choose a sample game'); return; }
+    const ok=onLoad(pgn.trim());
+    if(ok===false) setErr('Invalid PGN — please check the format and try again');
+  };
+  return (
+    <div style={{position:'fixed',inset:0,zIndex:100,background:'rgba(0,0,0,0.75)',
+      display:'flex',alignItems:'center',justifyContent:'center',padding:16}}
+      onClick={e=>e.target===e.currentTarget&&onClose?.()}>
+      <div style={{background:'var(--bg-2)',border:'1px solid var(--border)',borderRadius:14,
+        padding:28,width:'100%',maxWidth:560,boxShadow:'0 40px 80px rgba(0,0,0,0.6)'}}
+        className="slide-up">
+        <div style={{display:'flex',alignItems:'center',marginBottom:20}}>
+          <div>
+            <h2 style={{fontSize:20,fontWeight:800}}>Load a Game</h2>
+            <p style={{fontSize:13,color:'var(--text-2)',marginTop:2}}>Paste PGN notation to analyze with Stockfish</p>
+          </div>
+          {onClose&&<button onClick={onClose} style={{marginLeft:'auto',width:32,height:32,
+            borderRadius:8,background:'var(--bg-3)',color:'var(--text-2)',fontSize:18}}>×</button>}
+        </div>
+        <div style={{marginBottom:14}}>
+          <div style={{fontSize:11,color:'var(--text-3)',textTransform:'uppercase',letterSpacing:1,marginBottom:8,fontWeight:600}}>Sample Games</div>
+          <div style={{display:'flex',gap:6,flexWrap:'wrap'}}>
+            {SAMPLE_PGNS.map((s,i)=>(
+              <button key={i} onClick={()=>{setPgn(s.pgn);setErr('');}}
+                style={{padding:'5px 12px',borderRadius:6,background:'var(--bg-3)',
+                  border:'1px solid var(--border)',color:'var(--text-1)',fontSize:12,fontWeight:500}}>
+                {s.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <textarea value={pgn} onChange={e=>{setPgn(e.target.value);setErr('');}}
+          placeholder="Paste PGN here..." rows={8}
+          style={{width:'100%',padding:'12px 14px',background:'var(--bg-1)',
+            border:`1px solid ${err?'var(--red)':'var(--border)'}`,borderRadius:8,
+            color:'var(--text-0)',fontSize:13,fontFamily:'var(--mono)',
+            resize:'vertical',lineHeight:1.6,outline:'none'}}/>
+        {err&&<div style={{fontSize:12,color:'var(--red)',marginTop:6}}>{err}</div>}
+        <div style={{display:'flex',gap:8,marginTop:16}}>
+          {onClose&&<button onClick={onClose} style={{flex:1,padding:'10px',borderRadius:8,
+            background:'var(--bg-3)',border:'1px solid var(--border)',
+            color:'var(--text-1)',fontSize:14,fontWeight:600}}>Cancel</button>}
+          <button onClick={handle} style={{flex:2,padding:'10px',borderRadius:8,
+            background:'linear-gradient(135deg,#3b82f6,#6366f1)',border:'none',
+            color:'#fff',fontSize:14,fontWeight:700,
+            boxShadow:'0 4px 12px rgba(99,102,241,0.3)'}}>▶ Load & Analyze</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Main App ───────────────────────────────────────────────────────────────────
+function App(){
+  const {status:engineStatus,analyze,stop}=useStockfish();
+  const [gameData,setGameData]=useState(null);
+  const [annotations,setAnnotations]=useState([]);
+  const [evalHistory,setEvalHistory]=useState([]);
+  const [accuracy,setAccuracy]=useState({white:0,black:0});
+  const [currentMove,setCurrentMove]=useState(0);
+  const [isAnalyzing,setIsAnalyzing]=useState(false);
+  const [progress,setProgress]=useState(0);
+  const [tab,setTab]=useState('analysis');
+  const [flipped,setFlipped]=useState(false);
+  const [autoPlay,setAutoPlay]=useState(false);
+  const [showModal,setShowModal]=useState(true);
+  const [page,setPage]=useState('home'); // 'home' | 'analysis'
+  const autoRef=useRef(null);
+  const analysisRef=useRef(false);
+
+  // Keyboard nav
+  useEffect(()=>{
+    const h=e=>{
+      if(e.target.tagName==='TEXTAREA'||e.target.tagName==='INPUT') return;
+      if(e.key==='ArrowLeft') setCurrentMove(m=>Math.max(0,m-1));
+      if(e.key==='ArrowRight') setCurrentMove(m=>gameData?Math.min(gameData.positions.length-1,m+1):m);
+      if(e.key==='ArrowUp') setCurrentMove(0);
+      if(e.key==='ArrowDown') setCurrentMove(gameData?gameData.positions.length-1:0);
+      if(e.key==='f'||e.key==='F') setFlipped(f=>!f);
+    };
+    window.addEventListener('keydown',h);
+    return()=>window.removeEventListener('keydown',h);
+  },[gameData]);
+
+  // Auto-play
+  useEffect(()=>{
+    clearInterval(autoRef.current);
+    if(autoPlay&&gameData){
+      autoRef.current=setInterval(()=>{
+        setCurrentMove(m=>{
+          if(m>=gameData.positions.length-1){ setAutoPlay(false); return m; }
+          return m+1;
+        });
+      },1000);
+    }
+    return()=>clearInterval(autoRef.current);
+  },[autoPlay,gameData]);
+
+  const handleLoadPGN=useCallback(pgnText=>{
+    const data=parsePGN(pgnText);
+    if(!data||!data.moves.length) return false;
+    stop();
+    setAnnotations([]); setEvalHistory([]); setAccuracy({white:0,black:0});
+    setCurrentMove(0); setProgress(0); setGameData(data); setShowModal(false);
+    setPage('analysis');
+    return true;
+  },[stop]);
+
+  const runAnalysis=useCallback(async()=>{
+    if(!gameData||isAnalyzing||engineStatus!=='ready') return;
+    setIsAnalyzing(true); setAnnotations([]); setEvalHistory([]);
+    analysisRef.current=true;
+    const {positions,moves}=gameData;
+    const evals=[]; const anns=[];
+    for(let i=0;i<positions.length;i++){
+      if(!analysisRef.current) break;
+      setProgress(Math.round((i/positions.length)*100));
+      try{
+        const lines=await analyze(positions[i],18);
+        const {pvs,bestmove}=parseEngine(lines);
+        const isBlack=positions[i].includes(' b ');
+        const top=pvs[0];
+        const cp=top?(isBlack?-top.score:top.score):0;
+        evals.push({cp,isMate:top?.isMate||false,mateIn:top?.mateIn||0,pvs,bestmove});
+        if(i>0&&moves[i-1]){
+          const prev=evals[i-1]; const curr=evals[i];
+          const mv=moves[i-1]; const isW=mv.color==='w';
+          const cpLoss=isW?Math.max(0,prev.cp-curr.cp):Math.max(0,curr.cp-prev.cp);
+          const wasBest=prev.bestmove?(mv.uci===prev.bestmove||mv.uci===prev.bestmove.slice(0,4)):false;
+          const cls=classifyMove(cpLoss,wasBest);
+          anns.push({...mv,class:cls,cpLoss,scoreAfter:curr.cp,scoreBefore:prev.cp,
+            bestMove:prev.bestmove,pvs:curr.pvs,pvScore:curr.pvs?.[0]?.score});
+        }
+        setEvalHistory([...evals]); setAnnotations([...anns]);
+      } catch(err){
+        evals.push({cp:evals[evals.length-1]?.cp||0,pvs:[],bestmove:null});
+        if(i>0&&moves[i-1]) anns.push({...moves[i-1],class:'good',cpLoss:0,scoreAfter:0,pvs:[]});
+      }
+    }
+    if(analysisRef.current){
+      setAccuracy({white:calcAccuracy(anns,'w'),black:calcAccuracy(anns,'b')});
+      setProgress(100);
+    }
+    analysisRef.current=false; setIsAnalyzing(false);
+  },[gameData,isAnalyzing,engineStatus,analyze]);
+
+  const abort=()=>{ analysisRef.current=false; stop(); setIsAnalyzing(false); };
+
+  const curFen=gameData?.positions[currentMove]||null;
+  const curAnn=annotations[currentMove-1]||null;
+  const curEval=evalHistory[currentMove]||evalHistory[evalHistory.length-1]||null;
+  const lastMove=currentMove>0?gameData?.moves[currentMove-1]:null;
+  const totalMoves=gameData?.positions.length||0;
+
+  const arrows=[];
+  if(curAnn?.bestMove&&curAnn.bestMove!==curAnn.uci){
+    arrows.push({from:curAnn.bestMove.slice(0,2),to:curAnn.bestMove.slice(2,4),color:'green'});
+  }
+  if(curAnn&&['blunder','mistake','inaccuracy'].includes(curAnn.class)){
+    arrows.push({from:curAnn.from,to:curAnn.to,color:curAnn.class==='blunder'?'red':'orange'});
+  }
+
+  // ── HOME PAGE ──────────────────────────────────────────────────────────────
+  if(page==='home'){
+    const feats=[
+      {i:'📊',t:'Evaluation Bar',d:'Live +/- score with smooth animation'},
+      {i:'🤖',t:'Stockfish Depth 18',d:'3 engine lines per position, MultiPV'},
+      {i:'🚨',t:'8 Move Classifications',d:'Brilliant · Best · Good · Blunder…'},
+      {i:'📈',t:'Accuracy Score',d:'Chess.com-style % for both players'},
+      {i:'🔍',t:'Step-by-step Review',d:'Arrows for best vs played move'},
+      {i:'💬',t:'Human Explanations',d:'Why each mistake hurts your position'},
+    ];
+    return (
+      <div style={{minHeight:'100vh',background:'var(--bg-0)',display:'flex',flexDirection:'column'}}>
+        <nav style={{height:56,borderBottom:'1px solid var(--border)',display:'flex',
+          alignItems:'center',padding:'0 24px',background:'var(--bg-1)'}}>
+          <span style={{fontSize:22,fontWeight:800,
+            background:'linear-gradient(135deg,#60a5fa,#a78bfa)',
+            WebkitBackgroundClip:'text',WebkitTextFillColor:'transparent'}}>♟ KiroChess</span>
+          <button onClick={()=>{ setPage('analysis'); setShowModal(true); }}
+            style={{marginLeft:'auto',padding:'7px 18px',borderRadius:8,fontSize:14,fontWeight:700,
+              background:'linear-gradient(135deg,#3b82f6,#6366f1)',color:'#fff',
+              boxShadow:'0 2px 10px rgba(99,102,241,0.35)'}}>Open Analysis</button>
+        </nav>
+        <div style={{flex:1,display:'flex',flexDirection:'column',alignItems:'center',
+          justifyContent:'center',padding:'60px 24px',textAlign:'center'}}>
+          <div style={{display:'inline-flex',alignItems:'center',gap:6,padding:'5px 14px',
+            borderRadius:20,marginBottom:28,background:'rgba(99,102,241,0.12)',
+            border:'1px solid rgba(99,102,241,0.3)',fontSize:12,color:'#a78bfa',fontWeight:600}}>
+            ⚡ 100% Free · Powered by Stockfish · No sign-up
+          </div>
+          <h1 style={{fontSize:'clamp(36px,6vw,68px)',fontWeight:900,lineHeight:1.1,marginBottom:20,maxWidth:700}}>
+            <span style={{background:'linear-gradient(135deg,#f0f0f8,#9ca3af)',
+              WebkitBackgroundClip:'text',WebkitTextFillColor:'transparent'}}>Chess Analysis</span>
+            <br/>
+            <span style={{background:'linear-gradient(135deg,#60a5fa,#a78bfa)',
+              WebkitBackgroundClip:'text',WebkitTextFillColor:'transparent'}}>Like Chess.com</span>
+            <br/>
+            <span style={{background:'linear-gradient(135deg,#34d399,#22c55e)',
+              WebkitBackgroundClip:'text',WebkitTextFillColor:'transparent'}}>But Free.</span>
+          </h1>
+          <p style={{fontSize:17,color:'var(--text-2)',maxWidth:500,lineHeight:1.7,marginBottom:40}}>
+            Full game review with move classifications, accuracy scores, engine lines and human explanations — all free, all in your browser.
+          </p>
+          <button onClick={()=>{ setPage('analysis'); setShowModal(true); }}
+            style={{padding:'14px 36px',borderRadius:10,fontSize:16,fontWeight:800,
+              background:'linear-gradient(135deg,#3b82f6,#6366f1)',color:'#fff',
+              boxShadow:'0 4px 20px rgba(99,102,241,0.4)'}}>⚡ Start Analyzing Free</button>
+          <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(200px,1fr))',
+            gap:16,maxWidth:860,width:'100%',marginTop:72}}>
+            {feats.map((f,i)=>(
+              <div key={i} style={{padding:'20px',background:'var(--bg-2)',
+                border:'1px solid var(--border)',borderRadius:12,textAlign:'left'}}>
+                <div style={{fontSize:28,marginBottom:10}}>{f.i}</div>
+                <div style={{fontSize:14,fontWeight:700,marginBottom:6}}>{f.t}</div>
+                <div style={{fontSize:12,color:'var(--text-3)',lineHeight:1.6}}>{f.d}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+        <footer style={{textAlign:'center',padding:'16px 24px',borderTop:'1px solid var(--border)',
+          fontSize:12,color:'var(--text-3)'}}>KiroChess — Free chess analysis · Powered by Stockfish</footer>
+      </div>
+    );
+  }
+
+  // ── ANALYSIS PAGE ──────────────────────────────────────────────────────────
+  const statusColor={ready:'rgba(34,197,94,',loading:'rgba(251,191,36,',error:'rgba(239,68,68,'}[engineStatus]||'rgba(100,100,100,';
+  const statusText={ready:'● Stockfish Ready',loading:'◌ Loading…',error:'✕ Error'}[engineStatus]||'…';
+  const statusTxtColor={ready:'#4ade80',loading:'#fbbf24',error:'#f87171'}[engineStatus]||'#888';
+
+  return (
+    <div style={{minHeight:'100vh',background:'var(--bg-0)',display:'flex',flexDirection:'column'}}>
+      {/* NAV */}
+      <nav style={{height:52,borderBottom:'1px solid var(--border)',display:'flex',
+        alignItems:'center',padding:'0 16px',gap:12,flexShrink:0,background:'var(--bg-1)',flexWrap:'wrap'}}>
+        <button onClick={()=>setPage('home')} style={{fontSize:18,fontWeight:800,
+          background:'linear-gradient(135deg,#60a5fa,#a78bfa)',
+          WebkitBackgroundClip:'text',WebkitTextFillColor:'transparent',padding:0}}>♟ KiroChess</button>
+        {gameData?.header?.White&&(
+          <div style={{fontSize:12,color:'var(--text-2)'}}>
+            {gameData.header.White} vs {gameData.header.Black||'Black'}
+            {gameData.header.Date&&<span style={{color:'var(--text-3)',marginLeft:6}}>· {gameData.header.Date}</span>}
+          </div>
+        )}
+        <div style={{marginLeft:'auto',display:'flex',alignItems:'center',gap:8,flexWrap:'wrap'}}>
+          <div style={{padding:'3px 10px',borderRadius:20,fontSize:11,fontWeight:600,
+            background:`${statusColor}0.12)`,color:statusTxtColor,
+            border:`1px solid ${statusColor}0.25)`,display:'flex',alignItems:'center',gap:5}}>
+            <span style={{width:6,height:6,borderRadius:'50%',background:'currentColor',
+              animation:engineStatus==='loading'?'pulse 1s infinite':'none'}}/>
+            {statusText}
+          </div>
+          <button onClick={()=>setShowModal(true)} style={{padding:'5px 12px',borderRadius:7,
+            fontSize:13,fontWeight:600,background:'var(--bg-3)',border:'1px solid var(--border)',
+            color:'var(--text-1)'}}>+ Load PGN</button>
+          {gameData&&!isAnalyzing&&(
+            <button onClick={runAnalysis} disabled={engineStatus!=='ready'}
+              style={{padding:'5px 14px',borderRadius:7,fontSize:13,fontWeight:700,
+                background:'linear-gradient(135deg,#3b82f6,#6366f1)',color:'#fff',
+                boxShadow:'0 2px 8px rgba(99,102,241,0.3)'}}>⚡ Analyze</button>
+          )}
+          {isAnalyzing&&(
+            <button onClick={abort} style={{padding:'5px 12px',borderRadius:7,fontSize:13,fontWeight:600,
+              background:'rgba(239,68,68,0.15)',border:'1px solid rgba(239,68,68,0.3)',color:'#f87171'}}>
+              ■ Stop ({progress}%)
+            </button>
+          )}
+        </div>
+      </nav>
+
+      {/* PROGRESS */}
+      {isAnalyzing&&(
+        <div style={{height:2,background:'var(--bg-3)',flexShrink:0}}>
+          <div style={{height:'100%',width:`${progress}%`,
+            background:'linear-gradient(90deg,#3b82f6,#6366f1)',transition:'width 0.4s ease',
+            boxShadow:'0 0 8px rgba(99,102,241,0.6)'}}/>
+        </div>
+      )}
+
+      {/* MAIN */}
+      <div style={{display:'flex',flex:1,padding:'12px',gap:12,
+        justifyContent:'center',alignItems:'flex-start',flexWrap:'wrap',overflow:'auto'}}>
+
+        {/* LEFT: board */}
+        <div style={{display:'flex',flexDirection:'column',gap:8,flexShrink:0}}>
+          {/* Black player */}
+          <div style={{display:'flex',alignItems:'center',gap:10,padding:'6px 12px',
+            borderRadius:8,background:'var(--bg-2)',border:'1px solid var(--border)',width:506}}>
+            <span style={{fontSize:20}}>♚</span>
+            <div style={{flex:1}}>
+              <span style={{fontWeight:600,fontSize:13}}>{flipped?(gameData?.header?.White||'White'):(gameData?.header?.Black||'Black')}</span>
+            </div>
+            {annotations.length>0&&<span style={{fontFamily:'var(--mono)',fontSize:13,fontWeight:700,
+              color:(flipped?accuracy.white:accuracy.black)>=85?'#4ade80':(flipped?accuracy.white:accuracy.black)>=70?'#fbbf24':'#f87171'}}>
+              {flipped?accuracy.white:accuracy.black}%</span>}
+          </div>
+
+          {/* Board row */}
+          <div style={{display:'flex',alignItems:'flex-start'}}>
+            <EvalBar cp={curEval?.cp||0} isMate={curEval?.isMate||false} mateIn={curEval?.mateIn||0} height={480}/>
+            <Board fen={curFen} flipped={flipped} lastMove={lastMove} arrows={arrows} sz={60}/>
+          </div>
+
+          {/* White player */}
+          <div style={{display:'flex',alignItems:'center',gap:10,padding:'6px 12px',
+            borderRadius:8,background:'var(--bg-2)',border:'1px solid var(--border)',width:506}}>
+            <span style={{fontSize:20}}>♔</span>
+            <div style={{flex:1}}>
+              <span style={{fontWeight:600,fontSize:13}}>{flipped?(gameData?.header?.Black||'Black'):(gameData?.header?.White||'White')}</span>
+            </div>
+            {annotations.length>0&&<span style={{fontFamily:'var(--mono)',fontSize:13,fontWeight:700,
+              color:(flipped?accuracy.black:accuracy.white)>=85?'#4ade80':(flipped?accuracy.black:accuracy.white)>=70?'#fbbf24':'#f87171'}}>
+              {flipped?accuracy.black:accuracy.white}%</span>}
+          </div>
+
+          {/* Controls */}
+          <div style={{display:'flex',gap:6,justifyContent:'center',alignItems:'center'}}>
+            {[
+              {icon:'⏮',action:()=>setCurrentMove(0)},
+              {icon:'◀',action:()=>setCurrentMove(m=>Math.max(0,m-1))},
+              {icon:autoPlay?'⏸':'▶',action:()=>setAutoPlay(p=>!p),wide:true,active:autoPlay},
+              {icon:'▶',action:()=>setCurrentMove(m=>Math.min(totalMoves-1,m+1))},
+              {icon:'⏭',action:()=>setCurrentMove(totalMoves-1)},
+            ].map((b,i)=>(
+              <button key={i} onClick={b.action} style={{
+                width:b.wide?48:36,height:36,borderRadius:7,
+                background:b.active?'var(--accent)':'var(--bg-3)',
+                border:`1px solid ${b.active?'var(--accent)':'var(--border)'}`,
+                color:b.active?'#fff':'var(--text-1)',fontSize:16,
+                display:'flex',alignItems:'center',justifyContent:'center'}}>{b.icon}</button>
+            ))}
+            <div style={{width:1,height:20,background:'var(--border)',margin:'0 4px'}}/>
+            <button onClick={()=>setFlipped(f=>!f)} title="Flip board (F)"
+              style={{width:36,height:36,borderRadius:7,background:'var(--bg-3)',
+                border:'1px solid var(--border)',color:'var(--text-1)',fontSize:16,
+                display:'flex',alignItems:'center',justifyContent:'center'}}>⇅</button>
+          </div>
+          <div style={{textAlign:'center',fontSize:11,color:'var(--text-3)'}}>
+            {gameData?`Move ${currentMove} / ${totalMoves-1}`:'← → navigate · F flip'}
+          </div>
+        </div>
+
+        {/* RIGHT: sidebar */}
+        <div style={{width:296,background:'var(--bg-1)',border:'1px solid var(--border)',
+          borderRadius:12,display:'flex',flexDirection:'column',overflow:'hidden',
+          maxHeight:640,flexShrink:0}}>
+          {/* Tabs */}
+          <div style={{display:'flex',borderBottom:'1px solid var(--border)',flexShrink:0}}>
+            {[['analysis','Analysis'],['summary','Summary']].map(([id,lbl])=>(
+              <button key={id} onClick={()=>setTab(id)} style={{flex:1,padding:'11px 0',
+                background:tab===id?'var(--bg-2)':'transparent',border:'none',
+                borderBottom:tab===id?'2px solid var(--accent)':'2px solid transparent',
+                color:tab===id?'var(--accent)':'var(--text-3)',
+                fontSize:13,fontWeight:tab===id?700:500,cursor:'pointer',transition:'all 0.15s'}}>
+                {lbl}
+              </button>
+            ))}
+          </div>
+
+          {tab==='analysis'&&(
+            <>
+              <EvalGraph evalHistory={evalHistory.map(e=>({cp:e.cp}))} annotations={annotations}
+                currentMove={currentMove} onSeek={setCurrentMove}/>
+              {gameData?.moves.length>0&&(
+                <MoveList moves={gameData.moves} annotations={annotations}
+                  currentMove={currentMove} onSelect={setCurrentMove}/>
+              )}
+              <div style={{borderTop:'1px solid var(--border)',flexShrink:0,minHeight:120}}>
+                {gameData
+                  ?<AnnotationPanel ann={curAnn} moveNum={currentMove}/>
+                  :<div style={{padding:'24px 16px',textAlign:'center',color:'var(--text-3)',fontSize:13}}>
+                    <div style={{fontSize:36,marginBottom:10}}>♟</div>
+                    <div style={{fontWeight:700,fontSize:14,color:'var(--text-0)',marginBottom:6}}>No game loaded</div>
+                    <div style={{marginBottom:14}}>Load a PGN to start analyzing</div>
+                    <button onClick={()=>setShowModal(true)} style={{padding:'8px 18px',borderRadius:8,
+                      background:'linear-gradient(135deg,#3b82f6,#6366f1)',color:'#fff',fontSize:13,fontWeight:700}}>
+                      Load a Game
+                    </button>
+                  </div>}
+              </div>
+            </>
+          )}
+          {tab==='summary'&&(
+            <div style={{flex:1,overflowY:'auto'}}>
+              <Summary accuracy={accuracy} annotations={annotations} header={gameData?.header}/>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div style={{textAlign:'center',fontSize:11,color:'var(--text-3)',padding:'0 0 8px',flexShrink:0}}>
+        ← → navigate · F flip board · ↑ start · ↓ end
+      </div>
+
+      {showModal&&<PGNModal onLoad={handleLoadPGN} onClose={gameData?()=>setShowModal(false):undefined}/>}
+      <style>{`@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.4}}`}</style>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
